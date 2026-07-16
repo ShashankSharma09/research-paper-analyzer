@@ -1,0 +1,164 @@
+version: '3.8'
+
+services:
+  # ------------------------------------------
+  # 1. REVERSE PROXY / LOAD BALANCER
+  # ------------------------------------------
+  traefik:
+    image: traefik:v2.10
+    container_name: traefik
+    command:
+      - "--api.insecure=false"
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      - "--certificatesresolvers.myresolver.acme.tlschallenge=true"
+      # - "--certificatesresolvers.myresolver.acme.email=admin@yourdomain.com"
+      # - "--certificatesresolvers.myresolver.acme.storage=/letsencrypt/acme.json"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+      - "traefik_certs:/letsencrypt"
+    restart: always
+    networks:
+      - research_net
+
+  # ------------------------------------------
+  # 2. FRONTEND (Next.js)
+  # ------------------------------------------
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: research_frontend
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+    restart: always
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.frontend.rule=Host(`${DOMAIN_NAME:-research-analyzer.local}`)"
+      - "traefik.http.routers.frontend.entrypoints=websecure"
+      - "traefik.http.routers.frontend.tls.certresolver=myresolver"
+      - "traefik.http.services.frontend.loadbalancer.server.port=3000"
+    networks:
+      - research_net
+    depends_on:
+      - backend
+
+  # ------------------------------------------
+  # 3. BACKEND (FastAPI API)
+  # ------------------------------------------
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: research_backend
+    environment:
+      - ENVIRONMENT=production
+      - DATABASE_URL=${DATABASE_URL}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - SECRET_KEY=${SECRET_KEY}
+    restart: always
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.backend.rule=Host(`api.${DOMAIN_NAME:-research-analyzer.local}`)"
+      - "traefik.http.routers.backend.entrypoints=websecure"
+      - "traefik.http.routers.backend.tls.certresolver=myresolver"
+      - "traefik.http.services.backend.loadbalancer.server.port=8000"
+    networks:
+      - research_net
+    depends_on:
+      - postgres
+      - redis
+      - qdrant
+
+  # ------------------------------------------
+  # 4. CELERY WORKER (ML Pipeline)
+  # ------------------------------------------
+  celery_worker:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: research_worker
+    command: ["celery", "-A", "app.core.celery_app", "worker", "--loglevel=info", "--concurrency=4"]
+    environment:
+      - ENVIRONMENT=production
+      - DATABASE_URL=${DATABASE_URL}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      # Optionally add NVIDIA runtime for GPU inference
+      # - NVIDIA_VISIBLE_DEVICES=all
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+    restart: always
+    networks:
+      - research_net
+    depends_on:
+      - redis
+      - postgres
+      - qdrant
+
+  # ------------------------------------------
+  # 5. POSTGRESQL (Relational Data)
+  # ------------------------------------------
+  postgres:
+    image: ankane/pgvector:latest
+    container_name: research_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_production_data:/var/lib/postgresql/data
+    restart: always
+    networks:
+      - research_net
+
+  # ------------------------------------------
+  # 6. REDIS (Task Broker & Caching)
+  # ------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: research_redis
+    command: redis-server --requirepass ${REDIS_PASSWORD} --save 60 1 --loglevel warning
+    volumes:
+      - redis_production_data:/data
+    restart: always
+    networks:
+      - research_net
+
+  # ------------------------------------------
+  # 7. QDRANT (Vector Search Engine)
+  # ------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: research_qdrant
+    volumes:
+      - qdrant_production_data:/qdrant/storage
+    restart: always
+    networks:
+      - research_net
+
+volumes:
+  postgres_production_data:
+  redis_production_data:
+  qdrant_production_data:
+  traefik_certs:
+
+networks:
+  research_net:
+    driver: bridge
